@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: silex/emacs:${{ matrix.emacs_version }}-ci
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        emacs_version: ["29.4", "30.2"]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Lint
+        uses: tychoish/elisp-ci/lint@main
+        with:
+          elpaish: true
+          dependencies: annotated-completing-read
+      - name: Test
+        uses: tychoish/elisp-ci@main
+        with:
+          elpaish: true
+          dependencies: annotated-completing-read
+      - name: Coverage
+        uses: tychoish/elisp-ci/coverage@main
+        with:
+          elpaish: true
+          dependencies: annotated-completing-read
+          report-format: lcov
+          output-file: coverage/lcov.info
