@@ -74,9 +74,15 @@
   (setf (map-elt dashux--backends (dashux-backend-mode backend)) backend))
 
 (defun dashux-backend-for-mode (&optional mode)
-  "Return the backend registered for MODE, defaulting to `major-mode'."
-  (or (map-elt dashux--backends (or mode major-mode))
-      (user-error "No dashboard backend for %s" (or mode major-mode))))
+  "Return the backend registered for MODE or an ancestor mode.
+MODE defaults to `major-mode'."
+  (let* ((start (or mode major-mode))
+         (cur start)
+         (found nil))
+    (while (and cur (not (setq found (map-elt dashux--backends cur))))
+      (setq cur (get cur 'derived-mode-parent)))
+    (or found
+        (user-error "No dashboard backend for %s" start))))
 
 (defun dashux--copy-value (value)
   "Copy printable VALUE, including mutable strings and vectors."

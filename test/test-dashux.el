@@ -17,6 +17,7 @@
 (defvar-local dashux-test--layout nil)
 
 (define-derived-mode dashux-test-mode special-mode "Dashux-Test")
+(define-derived-mode dashux-test-child-mode dashux-test-mode "Dashux-Child")
 
 (defun dashux-test--backend ()
   "Return a deterministic mock backend with multi and single attributes."
@@ -75,6 +76,7 @@
 (ert-deftest dashux-register-and-copy ()
   (dashux-test--with-view
     (should (eq 'test (dashux-backend-id (dashux-backend-for-mode))))
+    (should (eq 'test (dashux-backend-id (dashux-backend-for-mode 'dashux-test-child-mode))))
     (should-error (dashux-backend-for-mode 'undefined-mode) :type 'user-error)
     (let ((snapshot (dashux-copy-state dashux--current)))
       (setf (plist-get (dashux-state-scope snapshot) :type) 'other)
