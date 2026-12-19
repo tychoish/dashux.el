@@ -272,5 +272,81 @@
     (should (equal '(:type project) (dashux-state-scope dashux--current)))
     (should (= 3 (length dashux-test--visible)))))
 
+(ert-deftest dashux-item-values-avoids-full-materialization-and-preserves-counts ()
+  (let ((dashux--backends (make-hash-table :test #'eq))
+        (dashux-saved-views nil)
+        (tag-calls 0))
+    (dashux-register-backend
+     (dashux-backend-create
+      :id 'fast :mode 'dashux-test-mode
+      :format-buffer-name (lambda (_) "*fast*")
+      :items-fn (lambda () dashux-test--items)
+      :attributes
+      (list (dashux-attribute-create
+             :name 'tag :label "tags" :cardinality 'multi
+             :item-values-fn (lambda (item)
+                              (setq tag-calls (1+ tag-calls))
+                              (plist-get item :tags))
+             :match-fn (lambda (item value) (member value (plist-get item :tags))))
+            (dashux-attribute-create
+             :name 'status :label "status" :cardinality 'single
+             :item-values-fn (lambda (item) (list (plist-get item :status)))
+             :match-fn (lambda (item value) (eq value (plist-get item :status)))))
+      :default-state-fn (lambda () (dashux-state-create))
+      :apply-fn #'ignore
+      :open-buffer-fn (lambda (_) (current-buffer))))
+    (with-temp-buffer
+      (dashux-test-mode)
+      (setq dashux-test--items
+            '((:name "one" :tags ("a" "b") :status open)
+              (:name "two" :tags ("c") :status closed)
+              (:name "three" :tags ("b") :status open)))
+      (dashux-mode 1)
+      (dashux-add-clause '(status + open))
+      (setq tag-calls 0)
+      (let ((table (dashux--candidate-table (dashux-backend-for-mode)
+                                            dashux--current dashux-test--items)))
+        (should (= 2 tag-calls))
+        (should-not (assoc "+tag:c" table))
+        (should (equal "→ 1 / 3" (cadr (assoc "+tag:a" table))))
+        (should (equal "→ 1 / 3" (cadr (assoc "-tag:a" table))))
+        (should (equal "→ 3 / 3" (cadr (assoc "+status:closed" table)))))
+      (dashux-add-clause '(tag - "a"))
+      (let ((table (dashux--candidate-table (dashux-backend-for-mode)
+                                            dashux--current dashux-test--items)))
+        (should (equal "→ 1 / 3" (cadr (assoc "+tag:a" table))))))))
+
+(ert-deftest dashux-remove-filter-skips-attribute-enumeration ()
+  (dashux-test--with-view
+    (let ((values-calls 0)
+          (items-calls 0)
+          (backend (dashux-backend-for-mode))
+          (original-acr (symbol-function 'annotated-completing-read)))
+      (setf (dashux-backend-items-fn backend)
+            (lambda ()
+              (setq items-calls (1+ items-calls))
+              dashux-test--items))
+      (seq-do (lambda (attr)
+                (when (dashux-attribute-values-fn attr)
+                  (let ((orig (dashux-attribute-values-fn attr)))
+                    (setf (dashux-attribute-values-fn attr)
+                          (lambda (items)
+                            (setq values-calls (1+ values-calls))
+                            (funcall orig items))))))
+              (dashux-backend-attributes backend))
+      (unwind-protect
+          (progn
+            (dashux-remove-filter)
+            (should (= 0 items-calls))
+            (should (= 0 values-calls))
+            (dashux-add-clause '(tag + "a"))
+            (setq values-calls 0)
+            (fset 'annotated-completing-read
+                  (lambda (table &rest _) (cddar table)))
+            (dashux-remove-filter)
+            (should (= 0 values-calls))
+            (should-not (dashux-state-clauses dashux--current)))
+        (fset 'annotated-completing-read original-acr)))))
+
 (provide 'test-dashux)
 ;;; test-dashux.el ends here

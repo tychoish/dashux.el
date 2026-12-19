@@ -25,7 +25,8 @@
 
 (cl-defstruct (dashux-attribute (:constructor dashux-attribute-create))
   "An enumerable or prompted dashboard attribute."
-  name label cardinality values-fn match-fn (supports-minus t) prompt-fn format-fn)
+  name label cardinality values-fn match-fn (supports-minus t) prompt-fn format-fn
+  item-values-fn)
 
 (cl-defstruct (dashux-state (:constructor dashux-state-create))
   "Printable dashboard view state."
@@ -139,41 +140,53 @@ MODE defaults to `major-mode'."
                 (dashux-backend-attributes backend))
       (user-error "Unknown dashboard attribute: %s" name)))
 
+(defun dashux--match-attr-clauses-p (attribute clauses item)
+  "Return non-nil if ITEM satisfies ATTRIBUTE's CLAUSES."
+  (let ((positive (seq-filter (lambda (clause) (eq (cadr clause) '+))
+                              clauses))
+        (match (dashux-attribute-match-fn attribute)))
+    (and (not (seq-some
+               (lambda (clause)
+                 (and (eq (cadr clause) '-)
+                      (funcall match item (nth 2 clause))))
+               clauses))
+         (or (null positive)
+             (if (eq (dashux-attribute-cardinality attribute) 'multi)
+                 (seq-every-p (lambda (clause)
+                                (funcall match item (nth 2 clause)))
+                              positive)
+               (seq-some (lambda (clause)
+                           (funcall match item (nth 2 clause)))
+                         positive))))))
+
+(defun dashux--filter-clauses (backend clauses items)
+  "Filter ITEMS with BACKEND using normalized CLAUSES."
+  (if (null clauses)
+      (copy-sequence items)
+    (let ((groups (make-hash-table :test #'eq)))
+      (seq-do (lambda (clause)
+                (pcase-let ((`(,attr ,_sign ,_value) (dashux--triple clause)))
+                  (dashux--attribute backend attr)
+                  (push (dashux--triple clause) (map-elt groups attr))))
+              clauses)
+      (let ((pairs (seq-map (lambda (entry)
+                              (cons (dashux--attribute backend (car entry))
+                                    (cdr entry)))
+                            (map-pairs groups))))
+        (seq-filter
+         (lambda (item)
+           (seq-every-p
+            (lambda (entry)
+              (dashux--match-attr-clauses-p (car entry) (cdr entry) item))
+            pairs))
+         items)))))
+
 (defun dashux-filter-items (backend state items)
   "Filter ITEMS with BACKEND using the clauses of STATE.
 Distinct attributes combine with AND.  Positive multi-valued clauses
 combine with AND; positive single-valued clauses combine with OR.
 Negative clauses always exclude matching items."
-  (let ((groups (make-hash-table :test #'eq)))
-    (seq-do (lambda (clause)
-              (pcase-let ((`(,attr ,_sign ,_value) (dashux--triple clause)))
-                (dashux--attribute backend attr)
-                (push (dashux--triple clause) (map-elt groups attr))))
-            (dashux-state-clauses state))
-    (seq-filter
-     (lambda (item)
-       (seq-every-p
-        (lambda (entry)
-          (let* ((attribute (dashux--attribute backend (car entry)))
-                 (clauses (cdr entry))
-                 (positive (seq-filter (lambda (clause) (eq (cadr clause) '+))
-                                       clauses))
-                 (match (dashux-attribute-match-fn attribute)))
-            (and (not (seq-some
-                       (lambda (clause)
-                         (and (eq (cadr clause) '-)
-                              (funcall match item (nth 2 clause))))
-                       clauses))
-                 (or (null positive)
-                     (if (eq (dashux-attribute-cardinality attribute) 'multi)
-                         (seq-every-p (lambda (clause)
-                                        (funcall match item (nth 2 clause)))
-                                      positive)
-                       (seq-some (lambda (clause)
-                                   (funcall match item (nth 2 clause)))
-                                 positive))))))
-        (map-pairs groups)))
-     items)))
+  (dashux--filter-clauses backend (dashux-state-clauses state) items))
 
 (defun dashux-merge-clause (state clause)
   "Return a copy of STATE with CLAUSE merged, replacing its opposite sign."
@@ -214,12 +227,22 @@ Use BACKEND to evaluate both states over ITEMS."
                 (funcall formatter value)
               value))))
 
-(defun dashux--candidate-table (backend state items)
-  "Build live-count ACR candidates for BACKEND, STATE, and ITEMS.
-Targets are (ACTION GROUP PAYLOAD) lists."
-  (let* ((current (dashux-filter-items backend state items))
-         (total (length items))
-         table)
+(defun dashux--item-value-counts (item-values-fn pool)
+  "Count distinct values produced by ITEM-VALUES-FN across POOL."
+  (let ((counts (make-hash-table :test #'equal)))
+    (seq-do
+     (lambda (item)
+       (seq-do
+        (lambda (value)
+          (setf (map-elt counts value) (1+ (map-elt counts value 0))))
+        (seq-uniq (seq-filter #'identity (funcall item-values-fn item)))))
+     pool)
+    counts))
+
+(defun dashux--remove-candidates (backend state items current total)
+  "Build removal ACR candidates for STATE using BACKEND over ITEMS.
+CURRENT is the currently visible subset and TOTAL is the pool size."
+  (let (table)
     (seq-do
      (lambda (clause)
        (let ((count (length (dashux-filter-items
@@ -230,51 +253,152 @@ Targets are (ACTION GROUP PAYLOAD) lists."
                        'remove "active" clause)
                  table))))
      (dashux-state-clauses state))
+    (nreverse table)))
+
+(defun dashux--candidate-table (backend state items)
+  "Build live-count ACR candidates for BACKEND, STATE, and ITEMS.
+Targets are (ACTION GROUP PAYLOAD) lists."
+  (let* ((current (dashux-filter-items backend state items))
+         (current-count (length current))
+         (total (length items))
+         (clauses (dashux-state-clauses state))
+         (table (nreverse (dashux--remove-candidates
+                           backend state items current total))))
     (seq-do
      (lambda (attribute)
-       (let ((name (dashux-attribute-name attribute))
-             (label (dashux-attribute-label attribute)))
+       (let* ((name (dashux-attribute-name attribute))
+              (label (dashux-attribute-label attribute))
+              (cardinality (dashux-attribute-cardinality attribute))
+              (match (dashux-attribute-match-fn attribute))
+              (values-fn (dashux-attribute-values-fn attribute))
+              (item-values-fn (dashux-attribute-item-values-fn attribute))
+              (signs (if (dashux-attribute-supports-minus attribute)
+                         '(+ -)
+                       '(+)))
+              (attr-clauses (seq-filter (lambda (c) (eq (car c) name)) clauses))
+              (other-clauses (seq-remove (lambda (c) (eq (car c) name)) clauses))
+              (has-single-pos (and (eq cardinality 'single)
+                                   (seq-some (lambda (c) (eq (cadr c) '+))
+                                             attr-clauses)))
+              (base-items :uninitialized)
+              (get-base (lambda ()
+                          (when (eq base-items :uninitialized)
+                            (setq base-items
+                                  (if other-clauses
+                                      (dashux--filter-clauses
+                                       backend other-clauses items)
+                                    items)))
+                          base-items)))
          (when (dashux-attribute-prompt-fn attribute)
            (seq-do (lambda (sign)
                      (push (list (format "%s%s:…" sign name) "enter value"
                                  'prompt label (list name sign))
                            table))
-                   (if (dashux-attribute-supports-minus attribute)
-                       '(+ -)
-                     '(+))))
-         (when (dashux-attribute-values-fn attribute)
-           (seq-do
-            (lambda (entry)
-              (seq-do
-               (lambda (sign)
-                 (let* ((clause (list name sign (car entry)))
-                        (next (dashux-filter-items
-                               backend (dashux-merge-clause state clause) items)))
-                   (unless (or (member clause (dashux-state-clauses state))
-                               (and current (or (null next) (equal current next))))
-                     (push (list (dashux--format-clause backend clause)
-                                 (string-join
-                                  (delq nil (list (format "→ %d / %d"
-                                                          (length next) total)
-                                                  (cdr entry)))
-                                  "  ")
-                                 'add label clause)
-                           table))))
-               (if (dashux-attribute-supports-minus attribute)
-                   '(+ -)
-                 '(+))))
-            (funcall (dashux-attribute-values-fn attribute) items)))))
+                   signs))
+         (when (or values-fn item-values-fn)
+           (let* ((counts (when (and item-values-fn current)
+                            (dashux--item-value-counts item-values-fn current)))
+                  (entries
+                   (cond
+                    (values-fn (funcall values-fn items))
+                    ((and current (not has-single-pos))
+                     (seq-map #'list
+                              (seq-uniq
+                               (append (map-keys counts)
+                                       (seq-map (lambda (c) (nth 2 c))
+                                                attr-clauses)))))
+                    (t
+                     (seq-map #'list
+                              (map-keys
+                               (dashux--item-value-counts
+                                item-values-fn
+                                (if current
+                                    (funcall get-base)
+                                  items))))))))
+             (seq-do
+              (lambda (entry)
+                (let* ((value (car entry))
+                       (ann (cdr entry))
+                       (opp-pos (member (list name '+ value) attr-clauses))
+                       (opp-neg (member (list name '- value) attr-clauses))
+                       (narrowing-for
+                        (lambda (sign)
+                          (not (or (if (eq sign '+) opp-neg opp-pos)
+                                   (and (eq sign '+) has-single-pos)))))
+                       (need-hits
+                        (and current
+                             (seq-some
+                              (lambda (sign)
+                                (and (not (member (list name sign value)
+                                                  attr-clauses))
+                                     (funcall narrowing-for sign)))
+                              signs)))
+                       (hits (when need-hits
+                               (if counts
+                                   (map-elt counts value 0)
+                                 (seq-count
+                                  (lambda (item) (funcall match item value))
+                                  current)))))
+                  (seq-do
+                   (lambda (sign)
+                     (let ((clause (list name sign value)))
+                       (unless (member clause attr-clauses)
+                         (let ((next-count
+                                (if (funcall narrowing-for sign)
+                                    (let ((count (if current
+                                                     (if (eq sign '+)
+                                                         hits
+                                                       (- current-count hits))
+                                                   0)))
+                                      (unless (and current
+                                                   (or (= count 0)
+                                                       (= count current-count)))
+                                        count))
+                                  (let* ((next-attr-clauses
+                                          (append
+                                           (seq-remove
+                                            (lambda (c)
+                                              (equal (nth 2 c) value))
+                                            attr-clauses)
+                                           (list clause)))
+                                         (next
+                                          (seq-filter
+                                           (lambda (item)
+                                             (dashux--match-attr-clauses-p
+                                              attribute next-attr-clauses item))
+                                           (funcall get-base))))
+                                    (unless (and current
+                                                 (or (null next)
+                                                     (equal current next)))
+                                      (length next))))))
+                           (when next-count
+                             (push (list (dashux--format-clause backend clause)
+                                         (string-join
+                                          (delq nil
+                                                (list (format "→ %d / %d"
+                                                              next-count total)
+                                                      ann))
+                                          "  ")
+                                         'add label clause)
+                                   table))))))
+                   signs)))
+              entries)))))
      (dashux-backend-attributes backend))
     (nreverse table)))
 
 (defun dashux--pick-filter (remove-only)
   "Pick and apply a filter action, limiting to removals when REMOVE-ONLY."
   (let* ((backend (dashux-backend-for-mode))
-         (table (dashux--candidate-table
-                 backend dashux--current (funcall (dashux-backend-items-fn backend))))
-         (choices (if remove-only
-                      (seq-filter (lambda (entry) (eq (nth 2 entry) 'remove)) table)
-                    table)))
+         (choices
+          (if remove-only
+              (when (dashux-state-clauses dashux--current)
+                (let* ((items (funcall (dashux-backend-items-fn backend)))
+                       (current (dashux-filter-items
+                                 backend dashux--current items)))
+                  (dashux--remove-candidates
+                   backend dashux--current items current (length items))))
+            (dashux--candidate-table
+             backend dashux--current (funcall (dashux-backend-items-fn backend))))))
     (if (null choices)
         (message "No further narrowing filters available")
       (when-let* ((action (annotated-completing-read
