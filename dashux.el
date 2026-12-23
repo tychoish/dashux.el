@@ -40,7 +40,12 @@
   "Protocol connecting dashboard data and rendering to dashux."
   id mode format-buffer-name items-fn attributes default-state-fn apply-fn
   capture-extra-fn restore-extra-fn clone-fn scope-prompt-fn scope-format-fn
-  open-buffer-fn)
+  open-buffer-fn item-key-fn parent-key-fn item-at-point-fn)
+
+(defface dashux-fold-indicator
+  '((t :weight bold))
+  "Face for hierarchy fold indicators in dashux dashboards."
+  :group 'dashux)
 
 (defvar dashux--backends (make-hash-table :test #'eq)
   "Registered backends keyed by major mode.")
@@ -65,6 +70,9 @@
 
 (defvar-local dashux--name-target nil
   "Last requested buffer name before uniqueness suffixes.")
+
+(defvar-local dashux--collapsed nil
+  "List of collapsed parent item keys in this dashboard buffer.")
 
 (defun dashux-register-backend (backend)
   "Register BACKEND for its major mode."
@@ -705,10 +713,155 @@ SCOPE-CHANGE skips the local non-empty check for a different item universe."
   "r" #'dashux-rename
   "w" #'dashux-scope)
 
+;;;; Hierarchy folding
+
+(defun dashux--item-key (backend item)
+  "Return the stable hierarchy key for ITEM under BACKEND."
+  (if-let* ((fn (dashux-backend-item-key-fn backend)))
+      (funcall fn item)
+    item))
+
+(defun dashux--parent-key (backend item)
+  "Return the parent hierarchy key for ITEM under BACKEND, or nil."
+  (when-let* ((fn (dashux-backend-parent-key-fn backend)))
+    (funcall fn item)))
+
+(defun dashux-fold-children-map (backend items)
+  "Return a hash table mapping parent keys to lists of child items in ITEMS."
+  (let ((table (make-hash-table :test #'equal)))
+    (when (dashux-backend-parent-key-fn backend)
+      (seq-do (lambda (item)
+                (when-let* ((pkey (dashux--parent-key backend item)))
+                  (push item (map-elt table pkey))))
+              items))
+    table))
+
+(defun dashux-fold-has-children-p (key children-map)
+  "Return non-nil when KEY has at least one child in CHILDREN-MAP."
+  (and key children-map (not (null (map-elt children-map key)))))
+
+(defun dashux-fold-collapsed-p (key &optional collapsed)
+  "Return non-nil when KEY is collapsed in COLLAPSED (or `dashux--collapsed')."
+  (and key (not (null (member key (or collapsed dashux--collapsed))))))
+
+(defun dashux-fold-indicator (key has-children-p &optional collapsed)
+  "Return a propertized fold indicator string for KEY.
+Shows bold `▸' when collapsed, bold `▾' when expanded with children,
+or a single space for leaf items."
+  (cond
+   ((not has-children-p) " ")
+   ((dashux-fold-collapsed-p key collapsed)
+    (propertize "▸" 'face 'dashux-fold-indicator
+                'help-echo "Collapsed (TAB to expand)"))
+   (t
+    (propertize "▾" 'face 'dashux-fold-indicator
+                'help-echo "Expanded (TAB to collapse)"))))
+
+(defun dashux-fold-depth (backend item items)
+  "Return tree depth of ITEM within ITEMS under BACKEND (0 for root)."
+  (if (not (dashux-backend-parent-key-fn backend))
+      0
+    (let ((by-key (make-hash-table :test #'equal))
+          (depth 0)
+          (seen nil)
+          (cur (dashux--parent-key backend item)))
+      (seq-do (lambda (it)
+                (setf (map-elt by-key (dashux--item-key backend it)) it))
+              items)
+      (while (and cur (not (member cur seen)))
+        (push cur seen)
+        (if-let* ((parent (map-elt by-key cur)))
+            (progn
+              (cl-incf depth)
+              (setq cur (dashux--parent-key backend parent)))
+          (setq cur nil)))
+      depth)))
+
+(defun dashux--ancestor-collapsed-p (item by-key backend collapsed)
+  "Return non-nil when any ancestor of ITEM is listed in COLLAPSED."
+  (let ((seen nil)
+        (cur (dashux--parent-key backend item))
+        (hidden nil))
+    (while (and cur (not hidden) (not (member cur seen)))
+      (push cur seen)
+      (if (member cur collapsed)
+          (setq hidden t)
+        (if-let* ((parent (map-elt by-key cur)))
+            (setq cur (dashux--parent-key backend parent))
+          (setq cur nil))))
+    hidden))
+
+(defun dashux-fold-filter-items (backend items &optional collapsed)
+  "Filter ITEMS, hiding descendants whose ancestor key is in COLLAPSED.
+COLLAPSED defaults to `dashux--collapsed'."
+  (let ((keys (or collapsed dashux--collapsed)))
+    (if (or (null keys) (not (dashux-backend-parent-key-fn backend)))
+        (copy-sequence items)
+      (let ((by-key (make-hash-table :test #'equal)))
+        (seq-do (lambda (it)
+                  (setf (map-elt by-key (dashux--item-key backend it)) it))
+                items)
+        (seq-remove (lambda (item)
+                      (dashux--ancestor-collapsed-p item by-key backend keys))
+                    items)))))
+
+(defun dashux--fold-item-at-point (backend)
+  "Return the hierarchy key of the item at point for BACKEND, or nil."
+  (if-let* ((fn (dashux-backend-item-at-point-fn backend)))
+      (funcall fn)
+    (when (derived-mode-p 'tabulated-list-mode)
+      (when-let* ((id (tabulated-list-get-id)))
+        (dashux--item-key backend id)))))
+
+(defun dashux--fold-apply (backend)
+  "Re-render the current dashboard buffer using BACKEND after a fold change."
+  (let ((state (or dashux--current
+                   (funcall (dashux-backend-default-state-fn backend)))))
+    (funcall (dashux-backend-apply-fn backend) state)))
+
+;;;###autoload
+(defun dashux-toggle-fold ()
+  "Toggle folding of the hierarchy node at point."
+  (interactive)
+  (let* ((backend (dashux-backend-for-mode))
+         (items (funcall (dashux-backend-items-fn backend)))
+         (children (dashux-fold-children-map backend items))
+         (key (dashux--fold-item-at-point backend)))
+    (unless (dashux-backend-parent-key-fn backend)
+      (user-error "This dashboard does not define a hierarchy"))
+    (cond
+     ((null key)
+      (user-error "No item at point"))
+     ((not (dashux-fold-has-children-p key children))
+      (message "Item has no child entries"))
+     ((member key dashux--collapsed)
+      (setq dashux--collapsed (delete key (copy-sequence dashux--collapsed)))
+      (dashux--fold-apply backend))
+     (t
+      (setq dashux--collapsed (cons key (copy-sequence dashux--collapsed)))
+      (dashux--fold-apply backend)))))
+
+;;;###autoload
+(defun dashux-toggle-fold-all ()
+  "Collapse all parent nodes if any are expanded, otherwise expand all."
+  (interactive)
+  (let* ((backend (dashux-backend-for-mode))
+         (items (funcall (dashux-backend-items-fn backend)))
+         (children (dashux-fold-children-map backend items))
+         (parents (map-keys children)))
+    (unless (dashux-backend-parent-key-fn backend)
+      (user-error "This dashboard does not define a hierarchy"))
+    (if (and parents (seq-every-p (lambda (p) (member p dashux--collapsed)) parents))
+        (setq dashux--collapsed nil)
+      (setq dashux--collapsed (copy-sequence parents)))
+    (dashux--fold-apply backend)))
+
 (defvar-keymap dashux-mode-map
   :doc "Dashboard filtering and view commands."
   "/" #'dashux-filter
-  "-" #'dashux-reset-to-base)
+  "-" #'dashux-reset-to-base
+  "<tab>" #'dashux-toggle-fold
+  "<backtab>" #'dashux-toggle-fold-all)
 
 (keymap-set dashux-mode-map "v" (cons "views" dashux-map))
 

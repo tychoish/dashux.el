@@ -348,5 +348,51 @@
             (should-not (dashux-state-clauses dashux--current)))
         (fset 'annotated-completing-read original-acr)))))
 
+(ert-deftest dashux-hierarchy-folding ()
+  "Verify hierarchy filtering, depth, indicators, toggle-fold, and fold-all."
+  (let ((dashux--backends (make-hash-table :test #'eq))
+        (dashux-saved-views nil)
+        (backend (dashux-test--backend)))
+    (setf (dashux-backend-item-key-fn backend) (lambda (it) (plist-get it :id))
+          (dashux-backend-parent-key-fn backend) (lambda (it) (plist-get it :parent))
+          (dashux-backend-item-at-point-fn backend) (lambda () "r1"))
+    (dashux-register-backend backend)
+    (with-temp-buffer
+      (dashux-test-mode)
+      (setq dashux-test--items
+            '((:id "r1" :name "root1" :parent nil)
+              (:id "c1" :name "child1" :parent "r1")
+              (:id "g1" :name "grand1" :parent "c1")
+              (:id "r2" :name "root2" :parent nil)))
+      (dashux-mode 1)
+      (let* ((cmap (dashux-fold-children-map backend dashux-test--items)))
+        (should (dashux-fold-has-children-p "r1" cmap))
+        (should-not (dashux-fold-has-children-p "r2" cmap))
+        (should (= 2 (dashux-fold-depth backend (nth 2 dashux-test--items) dashux-test--items)))
+        (should (equal "▾" (substring-no-properties (dashux-fold-indicator "r1" t))))
+        (should (eq 'dashux-fold-indicator (get-text-property 0 'face (dashux-fold-indicator "r1" t))))
+        (should (equal " " (dashux-fold-indicator "r2" nil)))
+        (dashux-toggle-fold)
+        (should (dashux-fold-collapsed-p "r1"))
+        (should (equal "▸" (substring-no-properties (dashux-fold-indicator "r1" t))))
+        (should (equal '("r1" "r2")
+                       (seq-map (lambda (it) (plist-get it :id))
+                                (dashux-fold-filter-items backend dashux-test--items))))
+        (dashux-toggle-fold-all)
+        (should (dashux-fold-collapsed-p "c1"))
+        (dashux-toggle-fold-all)
+        (should-not dashux--collapsed)
+        (should (= 4 (length (dashux-fold-filter-items backend dashux-test--items))))))))
+
+(ert-deftest dashux-hierarchy-cycle-safe ()
+  "Cyclic parent chains do not loop infinitely in depth or filtering."
+  (let ((backend (dashux-backend-create
+                  :id 'cyc :mode 'dashux-test-mode
+                  :item-key-fn (lambda (it) (plist-get it :id))
+                  :parent-key-fn (lambda (it) (plist-get it :parent))))
+        (items '((:id "a" :parent "b") (:id "b" :parent "a"))))
+    (should (integerp (dashux-fold-depth backend (car items) items)))
+    (should (null (dashux-fold-filter-items backend items '("a"))))))
+
 (provide 'test-dashux)
 ;;; test-dashux.el ends here
