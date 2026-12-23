@@ -394,5 +394,25 @@
     (should (integerp (dashux-fold-depth backend (car items) items)))
     (should (null (dashux-fold-filter-items backend items '("a"))))))
 
+(ert-deftest dashux-hierarchy-fold-state-is-buffer-local ()
+  (let ((backend (dashux-backend-create
+                  :id 'test-fold-local :mode 'dashux-test-mode
+                  :item-key-fn (lambda (item) (plist-get item :id))
+                  :parent-key-fn (lambda (item) (plist-get item :parent))))
+        (items '((:id "root") (:id "child" :parent "root")))
+        (first (generate-new-buffer " *dashux-fold-first*")))
+    (unwind-protect
+        (progn
+          (with-current-buffer first
+            (setq-local dashux--collapsed '("root"))
+            (should (equal (dashux-fold-filter-items backend items) (list (car items))))
+            (should-not (dashux-fold-filter-items backend (cdr items)))
+            (should-not (dashux-fold-filter-items backend nil)))
+          (with-temp-buffer
+            (should (equal (dashux-fold-filter-items backend items) items)))
+          (with-current-buffer first
+            (should (dashux-fold-collapsed-p "root"))))
+      (kill-buffer first))))
+
 (provide 'test-dashux)
 ;;; test-dashux.el ends here
