@@ -414,5 +414,30 @@
             (should (dashux-fold-collapsed-p "root"))))
       (kill-buffer first))))
 
+(ert-deftest dashux-fold-keys-only-bind-for-hierarchy-backends ()
+  "Fold keys fall through when a backend defines no hierarchy."
+  (let ((dashux--backends (make-hash-table :test #'eq))
+        (dashux-saved-views nil)
+        (backend (dashux-test--backend))
+        (mode-map (make-sparse-keymap)))
+    (define-key mode-map (kbd "TAB") 'dashux-test-tab-command)
+    (define-key mode-map (kbd "<backtab>") 'dashux-test-backtab-command)
+    (dashux-register-backend backend)
+    (with-temp-buffer
+      (dashux-test-mode)
+      (use-local-map mode-map)
+      (dashux-mode 1)
+      (should-not (key-binding (kbd "<tab>")))
+      (let ((unread-command-events (list 'tab)))
+        (should (eq 'dashux-test-tab-command
+                    (key-binding (read-key-sequence-vector nil)))))
+      (should (eq 'dashux-test-backtab-command (key-binding (kbd "<backtab>"))))
+      (should-error (dashux-toggle-fold) :type 'user-error)
+      (should-error (dashux-toggle-fold-all) :type 'user-error)
+      (setf (dashux-backend-parent-key-fn backend)
+            (lambda (item) (plist-get item :parent)))
+      (should (eq #'dashux-toggle-fold (key-binding (kbd "<tab>"))))
+      (should (eq #'dashux-toggle-fold-all (key-binding (kbd "<backtab>")))))))
+
 (provide 'test-dashux)
 ;;; test-dashux.el ends here

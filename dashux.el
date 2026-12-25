@@ -82,16 +82,20 @@
     (user-error "Invalid dashboard backend: %S" backend))
   (setf (map-elt dashux--backends (dashux-backend-mode backend)) backend))
 
+(defun dashux--find-backend (&optional mode)
+  "Return the backend registered for MODE or an ancestor mode, or nil.
+MODE defaults to `major-mode'."
+  (let ((cur (or mode major-mode))
+        (found nil))
+    (while (and cur (not (setq found (map-elt dashux--backends cur))))
+      (setq cur (get cur 'derived-mode-parent)))
+    found))
+
 (defun dashux-backend-for-mode (&optional mode)
   "Return the backend registered for MODE or an ancestor mode.
 MODE defaults to `major-mode'."
-  (let* ((start (or mode major-mode))
-         (cur start)
-         (found nil))
-    (while (and cur (not (setq found (map-elt dashux--backends cur))))
-      (setq cur (get cur 'derived-mode-parent)))
-    (or found
-        (user-error "No dashboard backend for %s" start))))
+  (or (dashux--find-backend mode)
+      (user-error "No dashboard backend for %s" (or mode major-mode))))
 
 (defun dashux--copy-value (value)
   "Copy printable VALUE, including mutable strings and vectors."
@@ -856,12 +860,18 @@ COLLAPSED defaults to `dashux--collapsed'."
       (setq dashux--collapsed (copy-sequence parents)))
     (dashux--fold-apply backend)))
 
+(defun dashux--fold-command (cmd)
+  "Return CMD when the current dashboard backend defines a hierarchy."
+  (when-let* ((backend (dashux--find-backend)))
+    (when (dashux-backend-parent-key-fn backend)
+      cmd)))
+
 (defvar-keymap dashux-mode-map
   :doc "Dashboard filtering and view commands."
   "/" #'dashux-filter
   "-" #'dashux-reset-to-base
-  "<tab>" #'dashux-toggle-fold
-  "<backtab>" #'dashux-toggle-fold-all)
+  "<tab>" '(menu-item "" dashux-toggle-fold :filter dashux--fold-command)
+  "<backtab>" '(menu-item "" dashux-toggle-fold-all :filter dashux--fold-command))
 
 (keymap-set dashux-mode-map "v" (cons "views" dashux-map))
 
